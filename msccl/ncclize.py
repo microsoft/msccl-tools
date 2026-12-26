@@ -399,13 +399,16 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 op_type = 'r' if idx == 0 and not (dstbuf, dstoff) in initialized[dst] else 'rrc'
                 yield (addr, src, dst, op_type, idx)
 
-    def make_intervals(src, dst, addrs_set):
+    def make_intervals(src, dst, addrs_set, snapshots):
         if len(addrs_set) == 0:
             return
 
         buffs_and_offs = []
         for addr, dst_op_type in addrs_set:
-            srcbuff, srcoff = get_buffer_and_offset(gpus[src], addr)
+            if (src, addr) in snapshots:
+                srcbuff, srcoff = 's', snapshots[src, addr]
+            else:
+                srcbuff, srcoff = get_buffer_and_offset(gpus[src], addr)
             dstbuff, dstoff = get_buffer_and_offset(gpus[dst], addr)
             buffs_and_offs.append((srcbuff, srcoff, dstbuff, dstoff, dst_op_type))
         
@@ -452,8 +455,46 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 readers[(rank,op.src_buffer,op.src_offset+i)].append(op)
                 writers[(rank,op.dst_buffer,op.dst_offset+i)].append(op)
 
+    step_copies = defaultdict(list)
+    extra_scratch = defaultdict(int)
+    scratch_base = {rank: gpu.scratch_size() for rank, gpu in gpus.items()}
+
+    def snapshot_sends(sends, step_idx):
+        # All sends in a step read the old values, even if incoming reductions
+        # to those addresses are serialized into several receive operations.
+        outgoing = {(src, addr) for addr, src, dst in sends}
+        incoming = {(dst, addr) for addr, src, dst in sends}
+        snapshots = {}
+        used = defaultdict(int)
+        for rank, addr in sorted(outgoing & incoming):
+            buf, off = get_buffer_and_offset(gpus[rank], addr)
+            slot = scratch_base[rank] + used[rank]
+            used[rank] += 1
+            extra_scratch[rank] = max(extra_scratch[rank], used[rank])
+            snapshots[rank, addr] = slot
+
+            # Reuse scratch across steps only after all previous sends finish.
+            deps = set()
+            copy = _Op(rank, None, step_idx, False, 'cpy', buf, off * instances,
+                       's', slot * instances, instances, [])
+            for i in range(instances):
+                src_key = (rank, buf, copy.src_offset + i)
+                dst_key = (rank, 's', copy.dst_offset + i)
+                deps.update(writers[src_key])
+                deps.update(readers[dst_key])
+                readers[src_key].append(copy)
+                writers[dst_key] = [copy]
+                readers[dst_key] = []
+            copy.depends = list(deps)
+            step_copies[rank].append(copy)
+        return snapshots
+
     step_idx = 0
     for algo_step in algorithm.steps:
+        snapshots = {}
+        if algorithm.collective.is_combining:
+            snapshots = snapshot_sends(algo_step.sends, step_idx)
+
         # Categorize and serialize sends
         serialized_steps = []
         for addr, src, dst, dst_op_type, idx in categorize_ops(algo_step.sends, initialized):
@@ -473,7 +514,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             # Combine sends into intervals and create multiple instances if necessary
             sends = []
             for (src, dst), addrs in grouped_sends.items():
-                intervals = list(make_intervals(src, dst, addrs))
+                intervals = list(make_intervals(src, dst, addrs, snapshots))
                 if channel_policy == ChannelPolicy.One:
                     num_chans = 1
                     channeled_intervals = [ (src_buf, src_off, dst_buf, dst_off, dst_op_type, cnt, 0) for src_buf, src_off, dst_buf, dst_off, dst_op_type, cnt in intervals ]
@@ -561,6 +602,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # Add dependencies for postcopies
     for rank, gpu in gpus.items():
         for op in gpu.postcopies:
+            op.step = step_idx
             for i in range(op.cnt):
                 op.depends.extend(writers[(rank,op.src_buffer,op.src_offset+i)])
                 op.depends.extend(readers[(rank,op.dst_buffer,op.dst_offset+i)])
@@ -622,7 +664,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     for rank, gpu in gpus.items():
         cpy_tb = _Threadblock(0)
         cpy_tb.rbid = len(gpu.threadblocks)
-        cpy_tb.steps = gpu.precopies + gpu.postcopies
+        cpy_tb.steps = gpu.precopies + step_copies[rank] + gpu.postcopies
         gpu.threadblocks.append(cpy_tb)
 
     # Filter out dependencies within the same threadblock and mark all ops that have a dependence on them
@@ -671,7 +713,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         gpu_elem.set('id', str(rank))
         gpu_elem.set('i_chunks', str(gpu.input_chunks))
         gpu_elem.set('o_chunks', str(gpu.output_chunks))
-        gpu_elem.set('s_chunks', str(gpu.scratch_size()))
+        gpu_elem.set('s_chunks', str(gpu.scratch_size() + extra_scratch[rank] * instances))
         for tb in gpu.threadblocks:
             tb_elem = ET.SubElement(gpu_elem, 'tb')
             tb_elem.set('id', str(tb.rbid))
