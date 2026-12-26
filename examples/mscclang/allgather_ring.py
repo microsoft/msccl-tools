@@ -29,7 +29,7 @@ def allgather_ring(size, channels, instances, protocol):
 parser = argparse.ArgumentParser()
 parser.add_argument('num_gpus', type=int, help ='number of gpus')
 parser.add_argument('channels', type=int, help='Number of channels to use for 1 instance of the ring [1-8]')
-parser.add_argument('instances', type=int, help='number of instances')
+parser.add_argument('instances', type=int, help='number of parallel copies of the ring on the same GPUs')
 parser.add_argument('--protocol', type=str, default='LL128', choices=['Simple', 'LL', 'LL128'], help ='NCCL protocol. Default: Simple')
 args = parser.parse_args()
 

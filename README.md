@@ -68,6 +68,23 @@ The language is still under development and lacks comprehensive documentation. F
 of our upcoming paper](https://arxiv.org/pdf/2201.11840.pdf) and the examples in
 [examples/mscclang](examples/mscclang/).
 
+### What does `instances` do?
+
+The `instances` argument to `MSCCLProgram` replicates the schedule on the same
+ranks. Each copy works on a different part of the message using its own
+thread blocks and channels. For example, compare the opening XML tags from
+these two runs of the [ring Allgather](examples/mscclang/allgather_ring.py):
+
+```sh
+python examples/mscclang/allgather_ring.py 4 1 1
+python examples/mscclang/allgather_ring.py 4 1 2
+```
+
+Both use four GPUs. With one instance the ring uses one channel and four
+chunks per loop. With two instances it uses two channels and eight chunks
+per loop. The default interleaved layout assigns chunks 0, 2, 4, 6 to the
+first ring and 1, 3, 5, 7 to the second.
+
 ## Synthesis
 
 MSCCL started out as a synthesizer for collective algorithms, and general synthesis of collective algorithms is an
