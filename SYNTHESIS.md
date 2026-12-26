@@ -38,6 +38,42 @@ Wrote to Allgather.n8-DGX1-steps2.rounds3.chunks2.msccl.json
 Wrote to Allgather.n8-DGX1-steps3.rounds7.chunks6.msccl.json
 ```
 
+## Custom topologies
+
+`links[dst][src]` gives the number of chunks that can travel from `src` to
+`dst` in one round. A zero means there is no direct link. For example, these
+three ranks have bidirectional links, but rank 0 can send only one chunk per
+round across its two outgoing links combined:
+
+```python
+from msccl.topologies import Topology
+from msccl.serialization import save_msccl_object
+
+links = [
+    [0, 1, 1],  # to rank 0
+    [1, 0, 1],  # to rank 1
+    [1, 1, 0],  # to rank 2
+]
+switches = [([0], [1, 2], 1, 'shared uplink')]
+topo = Topology('SharedUplink', links, switches)
+save_msccl_object(topo, 'uplink.json')
+```
+
+Each switch tuple contains source ranks, destination ranks, a shared capacity
+in chunks per round, and a name. The limit applies to the sum of transfers
+from those sources to those destinations. It adds a constraint to existing
+links. To limit traffic in the reverse direction too, add a second tuple
+such as `([1, 2], [0], 1, 'shared downlink')`.
+
+Try the saved topology with the solver:
+
+```
+$ msccl solve least-steps custom Allgather --topology-file uplink.json
+```
+
+Without the switch, each rank can send its chunk to both peers in one round.
+With the shared uplink, Allgather takes at least two rounds.
+
 ## Collectives
 
 MSCCL includes a number of built in common collectives.
