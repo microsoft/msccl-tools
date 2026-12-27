@@ -50,3 +50,21 @@ def test_allreduce_reuses_snapshot_after_send():
                 if int(first.get('s')) < int(op.get('s')) <= int(second.get('s'))}
         assert {gpu.find(f"tb[@id='{tb}']/step[@s='{s}']").get('type')
                 for tb, s in deps} == {'s', 'rrc'}
+
+
+@pytest.mark.parametrize('merge_contiguous', [True, False])
+def test_contiguous_exchange_snapshots(merge_contiguous):
+    chunks = 128
+    step = Step(chunks, [(addr, rank, 1 - rank) for addr in range(chunks) for rank in range(2)])
+    instance = Instance(1, chunks=chunks, extra_rounds=chunks - 1)
+    algo = Algorithm.make_implementation(allreduce(2), fully_connected(2), instance, [step])
+    for gpu in ET.fromstring(ncclize(algo, merge_contiguous=merge_contiguous)):
+        copies = gpu.find("tb[@send='-1'][@recv='-1']")
+        snapshots = copies.findall("step[@dstbuf='s']")
+        assert len(snapshots) == (1 if merge_contiguous else chunks)
+        assert sum(int(op.get('cnt')) for op in snapshots) == chunks
+        if merge_contiguous:
+            assert len(copies) == 2  # One snapshot and one final copy.
+            for op in gpu.findall("tb/step[@type='s']") + gpu.findall("tb/step[@type='rrc']"):
+                assert op.get('depid') == copies.get('id')
+                assert op.get('deps') == snapshots[0].get('s')

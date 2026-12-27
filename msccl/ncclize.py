@@ -466,6 +466,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         incoming = {(dst, addr) for addr, src, dst in sends}
         snapshots = {}
         used = defaultdict(int)
+        copies = []
         for rank, addr in sorted(outgoing & incoming):
             buf, off = get_buffer_and_offset(gpus[rank], addr)
             slot = scratch_base[rank] + used[rank]
@@ -473,12 +474,23 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             extra_scratch[rank] = max(extra_scratch[rank], used[rank])
             snapshots[rank, addr] = slot
 
-            # Reuse scratch across steps only after all previous sends finish.
+            # Coalesce before recording dependencies so all readers and
+            # writers refer to the same copy for the whole interval.
+            prev = copies[-1] if copies else None
+            if (merge_contiguous and prev and prev.gpu == rank and prev.src_buffer == buf and
+                prev.src_offset + prev.cnt == off * instances and
+                prev.dst_offset + prev.cnt == slot * instances):
+                prev.cnt += instances
+            else:
+                copies.append(_Op(rank, None, step_idx, False, 'cpy', buf, off * instances,
+                                  's', slot * instances, instances, []))
+
+        # Reuse scratch across steps only after all previous sends finish.
+        for copy in copies:
+            rank = copy.gpu
             deps = set()
-            copy = _Op(rank, None, step_idx, False, 'cpy', buf, off * instances,
-                       's', slot * instances, instances, [])
-            for i in range(instances):
-                src_key = (rank, buf, copy.src_offset + i)
+            for i in range(copy.cnt):
+                src_key = (rank, copy.src_buffer, copy.src_offset + i)
                 dst_key = (rank, 's', copy.dst_offset + i)
                 deps.update(writers[src_key])
                 deps.update(readers[dst_key])
@@ -607,6 +619,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 op.depends.extend(writers[(rank,op.src_buffer,op.src_offset+i)])
                 op.depends.extend(readers[(rank,op.dst_buffer,op.dst_offset+i)])
                 op.depends.extend(writers[(rank,op.dst_buffer,op.dst_offset+i)])
+            # Multiple offsets can share a single merged writer.
+            op.depends = list(dict.fromkeys(op.depends))
 
     # Fixup everything to match the instanced sends when multiple instances are generated
     if instances > 1:
